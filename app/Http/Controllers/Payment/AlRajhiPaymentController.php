@@ -90,13 +90,7 @@ class AlRajhiPaymentController extends Controller
         $raw = $verification['raw'] ?? [];
         $orderId = $raw['udf1'] ?? null;
 
-        $order = null;
-        if (! empty($trackId)) {
-            $order = Order::where('order_number', $trackId)->first();
-        }
-        if (! $order && ! empty($orderId)) {
-            $order = Order::find($orderId);
-        }
+        $order = $this->alRajhiService->findOrderForCallback($verification);
 
         if (! $order) {
             Log::error('Al Rajhi callback: Order not found', [
@@ -247,10 +241,7 @@ class AlRajhiPaymentController extends Controller
 
         if (! empty($encryptedTrandata)) {
             $verification = $this->alRajhiService->verifyCallback($encryptedTrandata);
-            $trackId = $verification['track_id'];
-            if (! empty($trackId)) {
-                $order = Order::where('order_number', $trackId)->first();
-            }
+            $order = $this->alRajhiService->findOrderForCallback($verification);
             if (! empty($verification['error'])) {
                 $errorMessage = $verification['error'];
             }

@@ -7,6 +7,7 @@ use App\Models\SystemSetting;
 use Exception;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 /**
  * Al Rajhi Bank / NeoLeap payment gateway (Bank Hosted payment page).
@@ -159,7 +160,7 @@ class AlRajhiPaymentService
             'password' => $this->password,
             'id' => $this->tranportalId,
             'currencyCode' => $this->currencyCode,
-            'trackId' => (string) $order->order_number,
+            'trackId' => $this->makeTrackId($order),
             'responseURL' => $responseUrl,
             'errorURL' => $errorUrl,
             'langid' => 'ar',
@@ -275,6 +276,35 @@ class AlRajhiPaymentService
                 'error' => 'فشل فك تشفير استجابة البنك: '.$e->getMessage(),
             ];
         }
+    }
+
+    /**
+     * Build a unique track ID per payment attempt, since the gateway rejects reused track IDs.
+     */
+    public function makeTrackId(Order $order): string
+    {
+        return $order->order_number.'-'.strtoupper(Str::random(6));
+    }
+
+    /**
+     * Find the order a gateway callback belongs to, using the order ID sent in udf1.
+     *
+     * @param  array{track_id: ?string, raw: array<string, mixed>}  $verification
+     */
+    public function findOrderForCallback(array $verification): ?Order
+    {
+        $trackId = (string) ($verification['track_id'] ?? '');
+        $orderId = $verification['raw']['udf1'] ?? null;
+
+        if (! empty($orderId)) {
+            $order = Order::find($orderId);
+
+            if ($order && $trackId !== '' && str_starts_with($trackId, (string) $order->order_number)) {
+                return $order;
+            }
+        }
+
+        return $trackId !== '' ? Order::where('order_number', $trackId)->first() : null;
     }
 
     /**

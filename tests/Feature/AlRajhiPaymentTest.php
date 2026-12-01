@@ -117,8 +117,49 @@ class AlRajhiPaymentTest extends TestCase
                 && $trandata['action'] === '1'
                 && $trandata['password'] === 'TEST_PASS_123'
                 && $trandata['amt'] === '57.50'
-                && $trandata['trackId'] === $order->order_number;
+                && str_starts_with($trandata['trackId'], $order->order_number.'-')
+                && $trandata['udf1'] === (string) $order->id;
         });
+    }
+
+    public function test_each_checkout_attempt_uses_a_unique_track_id(): void
+    {
+        $order = $this->createOrder($this->createUser());
+
+        Http::fake([
+            self::HOSTED_URL => Http::response([[
+                'status' => '1',
+                'result' => '600202312345678:https://securepayments.alrajhibank.com.sa/pg/paymentpage.htm',
+            ]], 200),
+        ]);
+
+        $this->get(route('payment.alrajhi.checkout', $order));
+        $this->get(route('payment.alrajhi.checkout', $order));
+
+        $service = new AlRajhiPaymentService;
+        $trackIds = Http::recorded()
+            ->map(fn (array $pair): string => $service->decrypt($pair[0]->data()[0]['trandata'])['trackId'])
+            ->unique();
+
+        $this->assertCount(2, $trackIds);
+    }
+
+    public function test_callback_with_suffixed_track_id_marks_order_paid(): void
+    {
+        $order = $this->createOrder($this->createUser());
+
+        $encryptedTrandata = (new AlRajhiPaymentService)->encrypt([
+            'result' => 'CAPTURED',
+            'tranid' => 'ARB-TXN-SFX',
+            'trackId' => $order->order_number.'-AB12CD',
+            'amt' => '57.50',
+            'udf1' => (string) $order->id,
+        ]);
+
+        $this->post(route('payment.alrajhi.callback'), ['trandata' => $encryptedTrandata])
+            ->assertViewIs('payments.alrajhi.success');
+
+        $this->assertEquals('paid', $order->refresh()->payment_status);
     }
 
     public function test_checkout_shows_failure_when_gateway_rejects_request(): void
