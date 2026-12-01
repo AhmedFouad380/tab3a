@@ -36,7 +36,7 @@ return [
     ],
 
     'alrajhi' => [
-        'base_url' => env('ALRAJHI_BASE_URL', 'https://securepayments.alrajhibank.com.sa/pg/payment/rest/'),
+        'base_url' => env('ALRAJHI_BASE_URL'),
         'tranportal_id' => env('ALRAJHI_TRANPORTAL_ID'),
         'password' => env('ALRAJHI_TRANPORTAL_PASSWORD'),
         'resource_key' => env('ALRAJHI_RESOURCE_KEY'),

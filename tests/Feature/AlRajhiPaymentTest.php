@@ -9,6 +9,7 @@ use App\Models\Order;
 use App\Models\User;
 use App\Services\Payment\AlRajhiPaymentService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Http;
 use Laravel\Sanctum\Sanctum;
@@ -18,15 +19,18 @@ class AlRajhiPaymentTest extends TestCase
 {
     use RefreshDatabase;
 
+    private const HOSTED_URL = 'https://securepayments.alrajhibank.com.sa/pg/payment/hosted.htm';
+
     protected function setUp(): void
     {
         parent::setUp();
 
         Config::set('services.alrajhi.tranportal_id', 'TEST_TRAN_ID');
         Config::set('services.alrajhi.password', 'TEST_PASS_123');
-        Config::set('services.alrajhi.resource_key', '1234567890123456'); // 16 bytes key
+        Config::set('services.alrajhi.resource_key', '12345678901234567890123456789012');
         Config::set('services.alrajhi.currency_code', '682');
-        Config::set('services.alrajhi.base_url', 'https://securepayments.alrajhibank.com.sa/pg/payment/rest/');
+        Config::set('services.alrajhi.mode', 'sandbox');
+        Config::set('services.alrajhi.base_url', null);
     }
 
     private function createUser(): User
@@ -92,23 +96,49 @@ class AlRajhiPaymentTest extends TestCase
         $user = $this->createUser();
         $order = $this->createOrder($user);
 
-        $service = new AlRajhiPaymentService;
-        $mockDecryptedResponse = [
-            'result' => 'SUCCESS',
-            'paymentId' => 'PAY-RAJHI-12345',
-            'paymentURL' => 'https://securepayments.alrajhibank.com.sa/pg/checkout?id=PAY-RAJHI-12345',
-        ];
-        $mockEncrypted = $service->encrypt($mockDecryptedResponse);
-
         Http::fake([
-            'https://securepayments.alrajhibank.com.sa/pg/payment/rest/performTransaction' => Http::response([
-                'trandata' => $mockEncrypted,
-            ], 200),
+            self::HOSTED_URL => Http::response([[
+                'status' => '1',
+                'result' => '600202312345678:https://securepayments.alrajhibank.com.sa/pg/paymentpage.htm',
+            ]], 200),
         ]);
 
         $response = $this->get(route('payment.alrajhi.checkout', $order));
 
-        $response->assertRedirect('https://securepayments.alrajhibank.com.sa/pg/checkout?id=PAY-RAJHI-12345');
+        $response->assertRedirect('https://securepayments.alrajhibank.com.sa/pg/paymentpage.htm?PaymentID=600202312345678');
+
+        Http::assertSent(function (Request $request) use ($order): bool {
+            $body = $request->data();
+            $trandata = (new AlRajhiPaymentService)->decrypt($body[0]['trandata']);
+
+            return $request->url() === self::HOSTED_URL
+                && $body[0]['id'] === 'TEST_TRAN_ID'
+                && $body[0]['responseURL'] === route('payment.alrajhi.callback')
+                && $trandata['action'] === '1'
+                && $trandata['password'] === 'TEST_PASS_123'
+                && $trandata['amt'] === '57.50'
+                && $trandata['trackId'] === $order->order_number;
+        });
+    }
+
+    public function test_checkout_shows_failure_when_gateway_rejects_request(): void
+    {
+        $user = $this->createUser();
+        $order = $this->createOrder($user);
+
+        Http::fake([
+            self::HOSTED_URL => Http::response([[
+                'status' => '2',
+                'error' => 'IPAY0100013',
+                'errorText' => 'Invalid tranportal id',
+            ]], 200),
+        ]);
+
+        $response = $this->get(route('payment.alrajhi.checkout', $order));
+
+        $response->assertOk();
+        $response->assertViewIs('payments.alrajhi.failed');
+        $response->assertSee('Invalid tranportal id');
     }
 
     public function test_checkout_redirects_if_order_already_paid(): void
@@ -173,7 +203,7 @@ class AlRajhiPaymentTest extends TestCase
         $service = new AlRajhiPaymentService;
         $callbackPayload = [
             'result' => 'DECLINED',
-            'error_text' => 'Insufficient funds',
+            'errorText' => 'Insufficient funds',
             'tranid' => 'ARB-FAIL-111222',
             'trackId' => $order->order_number,
             'amt' => '57.50',
@@ -200,6 +230,54 @@ class AlRajhiPaymentTest extends TestCase
         ]);
     }
 
+    public function test_callback_with_amount_mismatch_does_not_mark_order_paid(): void
+    {
+        $user = $this->createUser();
+        $order = $this->createOrder($user);
+
+        $encryptedTrandata = (new AlRajhiPaymentService)->encrypt([
+            'result' => 'CAPTURED',
+            'tranid' => 'ARB-TXN-LOW',
+            'trackId' => $order->order_number,
+            'amt' => '1.00',
+            'udf1' => (string) $order->id,
+        ]);
+
+        $response = $this->post(route('payment.alrajhi.callback'), [
+            'trandata' => $encryptedTrandata,
+        ]);
+
+        $response->assertViewIs('payments.alrajhi.failed');
+
+        $this->assertEquals('unpaid', $order->refresh()->payment_status);
+        $this->assertDatabaseMissing('payments', [
+            'order_id' => $order->id,
+            'status' => 'successful',
+        ]);
+    }
+
+    public function test_repeated_successful_callback_is_processed_once(): void
+    {
+        $user = $this->createUser();
+        $order = $this->createOrder($user);
+
+        $encryptedTrandata = (new AlRajhiPaymentService)->encrypt([
+            'result' => 'CAPTURED',
+            'tranid' => 'ARB-TXN-DUP',
+            'trackId' => $order->order_number,
+            'amt' => '57.50',
+            'udf1' => (string) $order->id,
+        ]);
+
+        $this->post(route('payment.alrajhi.callback'), ['trandata' => $encryptedTrandata])
+            ->assertViewIs('payments.alrajhi.success');
+        $this->post(route('payment.alrajhi.callback'), ['trandata' => $encryptedTrandata])
+            ->assertViewIs('payments.alrajhi.success');
+
+        $this->assertDatabaseCount('order_status_histories', 1);
+        $this->assertDatabaseCount('app_notifications', 1);
+    }
+
     public function test_api_initiate_payment_for_authenticated_user(): void
     {
         $user = $this->createUser();
@@ -207,18 +285,11 @@ class AlRajhiPaymentTest extends TestCase
 
         Sanctum::actingAs($user);
 
-        $service = new AlRajhiPaymentService;
-        $mockDecryptedResponse = [
-            'result' => 'SUCCESS',
-            'paymentId' => 'PAY-API-999',
-            'paymentURL' => 'https://securepayments.alrajhibank.com.sa/pg/checkout?id=PAY-API-999',
-        ];
-        $mockEncrypted = $service->encrypt($mockDecryptedResponse);
-
         Http::fake([
-            'https://securepayments.alrajhibank.com.sa/pg/payment/rest/performTransaction' => Http::response([
-                'trandata' => $mockEncrypted,
-            ], 200),
+            self::HOSTED_URL => Http::response([[
+                'status' => '1',
+                'result' => 'PAY-API-999:https://securepayments.alrajhibank.com.sa/pg/paymentpage.htm',
+            ]], 200),
         ]);
 
         $response = $this->postJson('/api/v1/payments/alrajhi/initiate', [
@@ -228,7 +299,7 @@ class AlRajhiPaymentTest extends TestCase
         $response->assertOk()
             ->assertJson([
                 'success' => true,
-                'payment_url' => 'https://securepayments.alrajhibank.com.sa/pg/checkout?id=PAY-API-999',
+                'payment_url' => 'https://securepayments.alrajhibank.com.sa/pg/paymentpage.htm?PaymentID=PAY-API-999',
                 'payment_id' => 'PAY-API-999',
                 'order_number' => $order->order_number,
             ]);

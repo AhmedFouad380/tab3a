@@ -8,12 +8,19 @@ use Exception;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
+/**
+ * Al Rajhi Bank / NeoLeap payment gateway (Bank Hosted payment page).
+ */
 class AlRajhiPaymentService
 {
     /**
-     * Standard fixed IV used by Al Rajhi Bank REST API.
+     * Fixed IV used by the gateway for AES-256-CBC encryption.
      */
     public const DEFAULT_IV = 'PGKEYENCDECIVSPC';
+
+    public const SANDBOX_BASE_URL = 'https://securepayments.alrajhibank.com.sa/pg/payment/';
+
+    public const PRODUCTION_BASE_URL = 'https://digitalpayments.alrajhibank.com.sa/pg/payment/';
 
     protected string $baseUrl;
 
@@ -37,10 +44,13 @@ class AlRajhiPaymentService
      */
     public function loadConfiguration(): void
     {
-        $this->baseUrl = (string) (config('services.alrajhi.base_url')
-            ?: SystemSetting::getSetting('alrajhi_base_url', 'ar', 'https://securepayments.alrajhibank.com.sa/pg/payment/rest/'));
+        $this->mode = (string) (config('services.alrajhi.mode')
+            ?: SystemSetting::getSetting('alrajhi_mode', 'ar', 'sandbox'));
 
-        // Ensure trailing slash
+        $this->baseUrl = (string) (config('services.alrajhi.base_url')
+            ?: SystemSetting::getSetting('alrajhi_base_url', 'ar')
+            ?: ($this->mode === 'production' ? self::PRODUCTION_BASE_URL : self::SANDBOX_BASE_URL));
+
         $this->baseUrl = rtrim($this->baseUrl, '/').'/';
 
         $this->tranportalId = config('services.alrajhi.tranportal_id')
@@ -54,9 +64,6 @@ class AlRajhiPaymentService
 
         $this->currencyCode = (string) (config('services.alrajhi.currency_code')
             ?: SystemSetting::getSetting('alrajhi_currency_code', 'ar', '682'));
-
-        $this->mode = (string) (config('services.alrajhi.mode')
-            ?: SystemSetting::getSetting('alrajhi_mode', 'ar', 'sandbox'));
     }
 
     /**
@@ -70,38 +77,21 @@ class AlRajhiPaymentService
     }
 
     /**
-     * Format resource key to 16-byte binary key suitable for AES-128.
-     */
-    public function formatKey(?string $key = null): string
-    {
-        $key = $key ?: (string) $this->resourceKey;
-
-        if (strlen($key) === 32 && ctype_xdigit($key)) {
-            $binary = hex2bin($key);
-            if ($binary !== false) {
-                return $binary;
-            }
-        }
-
-        if (strlen($key) === 16) {
-            return $key;
-        }
-
-        return substr(hash('sha256', $key, true), 0, 16);
-    }
-
-    /**
-     * Encrypt an associative array payload into Al Rajhi uppercase hex string.
+     * Encrypt a transaction payload into the gateway "trandata" hex string.
+     *
+     * The payload is wrapped in a JSON array, URL-encoded, then encrypted with
+     * AES-256-CBC using the 32-character terminal resource key.
+     *
+     * @param  array<string, mixed>  $data
      */
     public function encrypt(array $data, ?string $key = null): string
     {
-        $plainText = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        $binaryKey = $this->formatKey($key);
+        $plainText = urlencode(json_encode([$data], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
 
         $encrypted = openssl_encrypt(
             $plainText,
-            'aes-128-cbc',
-            $binaryKey,
+            'aes-256-cbc',
+            $this->resolveKey($key),
             OPENSSL_RAW_DATA,
             self::DEFAULT_IV
         );
@@ -110,26 +100,25 @@ class AlRajhiPaymentService
             throw new Exception('Al Rajhi Encryption Failed: '.openssl_error_string());
         }
 
-        return strtoupper(bin2hex($encrypted));
+        return bin2hex($encrypted);
     }
 
     /**
-     * Decrypt Al Rajhi hex response string back to an associative array.
+     * Decrypt a gateway "trandata" hex string into the transaction fields.
+     *
+     * @return array<string, mixed>
      */
     public function decrypt(string $encryptedHex, ?string $key = null): array
     {
-        $binaryKey = $this->formatKey($key);
-        $cleanHex = trim($encryptedHex);
-
-        $ciphertext = @hex2bin($cleanHex);
+        $ciphertext = @hex2bin(trim($encryptedHex));
         if ($ciphertext === false) {
             throw new Exception('Al Rajhi Decryption Failed: Invalid hex string provided.');
         }
 
         $decrypted = openssl_decrypt(
             $ciphertext,
-            'aes-128-cbc',
-            $binaryKey,
+            'aes-256-cbc',
+            $this->resolveKey($key),
             OPENSSL_RAW_DATA,
             self::DEFAULT_IV
         );
@@ -140,16 +129,21 @@ class AlRajhiPaymentService
 
         $result = json_decode($decrypted, true);
         if (! is_array($result)) {
+            $result = json_decode(urldecode($decrypted), true);
+        }
+
+        if (! is_array($result)) {
             throw new Exception('Al Rajhi Decryption Failed: Decrypted text is not valid JSON.');
         }
 
-        return $result;
+        return $this->unwrapList($result);
     }
 
     /**
-     * Initiate a payment session with Al Rajhi Bank for an Order.
+     * Initiate a Bank Hosted payment session for an Order.
      *
-     * @return array{success: bool, payment_url: ?string, payment_id: ?string, raw: array, error: ?string}
+     * @param  array<string, mixed>  $extra
+     * @return array{success: bool, payment_url: ?string, payment_id: ?string, raw: array<string, mixed>, error: ?string}
      */
     public function initiatePayment(Order $order, string $responseUrl, string $errorUrl, array $extra = []): array
     {
@@ -157,30 +151,29 @@ class AlRajhiPaymentService
             throw new Exception('بيانات اعتماد بوابة دفع الراجحي غير مكتملة (Tranportal ID, Password, Resource Key).');
         }
 
-        $trackId = $order->order_number;
-        $amount = number_format((float) $order->total_amount, 2, '.', '');
+        $amount = $this->formatAmount($order->total_amount);
 
         $payload = array_merge([
-            'id' => $this->tranportalId,
-            'password' => $this->password,
-            'action' => '1', // 1 indicates purchase
             'amt' => $amount,
+            'action' => '1',
+            'password' => $this->password,
+            'id' => $this->tranportalId,
             'currencyCode' => $this->currencyCode,
-            'trackId' => $trackId,
+            'trackId' => (string) $order->order_number,
             'responseURL' => $responseUrl,
             'errorURL' => $errorUrl,
+            'langid' => 'ar',
             'udf1' => (string) $order->id,
             'udf2' => (string) $order->user_id,
             'udf3' => (string) $order->order_type,
         ], $extra);
 
-        $encryptedTrandata = $this->encrypt($payload);
-
-        $requestBody = [
+        $requestBody = [[
             'id' => $this->tranportalId,
-            'trandata' => $encryptedTrandata,
-            'operat' => 'webView',
-        ];
+            'trandata' => $this->encrypt($payload),
+            'responseURL' => $responseUrl,
+            'errorURL' => $errorUrl,
+        ]];
 
         Log::info('Al Rajhi Payment Initiation Request', [
             'order_number' => $order->order_number,
@@ -189,13 +182,10 @@ class AlRajhiPaymentService
         ]);
 
         try {
-            $clientIp = request()->ip() ?? '127.0.0.1';
             $response = Http::timeout(25)
-                ->withHeaders([
-                    'Content-Type' => 'application/json',
-                    'X-FORWARDED-FOR' => $clientIp,
-                ])
-                ->post($this->baseUrl.'performTransaction', $requestBody);
+                ->acceptJson()
+                ->asJson()
+                ->post($this->baseUrl.'hosted.htm', $requestBody);
 
             if (! $response->successful()) {
                 Log::error('Al Rajhi Gateway HTTP Error', [
@@ -203,103 +193,69 @@ class AlRajhiPaymentService
                     'body' => $response->body(),
                 ]);
 
-                return [
-                    'success' => false,
-                    'payment_url' => null,
-                    'payment_id' => null,
-                    'raw' => [],
-                    'error' => 'تعذر الاتصال بخادم بنك الراجحي: كود '.$response->status(),
-                ];
+                return $this->failedInitiation('تعذر الاتصال بخادم بنك الراجحي: كود '.$response->status());
             }
 
-            $responseJson = $response->json();
-            $encryptedResponse = $responseJson['trandata'] ?? null;
+            $result = $this->unwrapList((array) $response->json());
 
-            if (empty($encryptedResponse)) {
-                return [
-                    'success' => false,
-                    'payment_url' => null,
-                    'payment_id' => null,
-                    'raw' => $responseJson ?? [],
-                    'error' => $responseJson['error'] ?? 'لم يتم استلام نص التشفير trandata من البنك.',
-                ];
-            }
-
-            $decrypted = $this->decrypt($encryptedResponse);
-
-            Log::info('Al Rajhi Payment Initiation Response Decrypted', [
+            Log::info('Al Rajhi Payment Initiation Response', [
                 'order_number' => $order->order_number,
-                'result' => $decrypted['result'] ?? null,
-                'payment_id' => $decrypted['paymentId'] ?? $decrypted['paymentid'] ?? null,
+                'status' => $result['status'] ?? null,
+                'error' => $result['error'] ?? null,
             ]);
 
-            $paymentUrl = $decrypted['paymentURL']
-                ?? $decrypted['paymentUrl']
-                ?? $decrypted['targetUrl']
-                ?? null;
+            if ((string) ($result['status'] ?? '') !== '1' || empty($result['result'])) {
+                $error = $result['errorText'] ?? $result['error'] ?? 'فشل إنشاء رابط الدفع لدى البنك.';
 
-            $paymentId = $decrypted['paymentId']
-                ?? $decrypted['paymentid']
-                ?? $decrypted['tranid']
-                ?? null;
+                return $this->failedInitiation($error, $result);
+            }
 
-            if (empty($paymentUrl)) {
-                return [
-                    'success' => false,
-                    'payment_url' => null,
-                    'payment_id' => $paymentId,
-                    'raw' => $decrypted,
-                    'error' => $decrypted['error_text'] ?? $decrypted['result'] ?? 'فشل إنشاء رابط الدفع لدى البنك.',
-                ];
+            [$paymentId, $paymentPageUrl] = array_pad(explode(':', (string) $result['result'], 2), 2, null);
+
+            if (empty($paymentId) || empty($paymentPageUrl)) {
+                return $this->failedInitiation('استجابة غير متوقعة من البنك عند إنشاء رابط الدفع.', $result);
             }
 
             return [
                 'success' => true,
-                'payment_url' => $paymentUrl,
+                'payment_url' => $paymentPageUrl.'?PaymentID='.$paymentId,
                 'payment_id' => $paymentId,
-                'raw' => $decrypted,
+                'raw' => $result,
                 'error' => null,
             ];
 
         } catch (Exception $e) {
             Log::error('Al Rajhi Initiate Payment Exception', [
                 'message' => $e->getMessage(),
-                'trace' => $e->getTraceAsString(),
             ]);
 
-            return [
-                'success' => false,
-                'payment_url' => null,
-                'payment_id' => null,
-                'raw' => [],
-                'error' => $e->getMessage(),
-            ];
+            return $this->failedInitiation($e->getMessage());
         }
     }
 
     /**
-     * Verify and parse the incoming callback trandata from Al Rajhi.
+     * Verify and parse the incoming callback trandata from the gateway.
      *
-     * @return array{is_paid: bool, result_code: string, transaction_id: ?string, track_id: ?string, amount: ?string, raw: array, error: ?string}
+     * @return array{is_paid: bool, result_code: string, transaction_id: ?string, payment_id: ?string, track_id: ?string, amount: ?string, auth_code: ?string, raw: array<string, mixed>, error: ?string}
      */
     public function verifyCallback(string $encryptedTrandata): array
     {
         try {
             $data = $this->decrypt($encryptedTrandata);
 
-            // In Al Rajhi specs, successful payment returns result 'CAPTURED'
             $resultCode = strtoupper((string) ($data['result'] ?? ''));
-            $isPaid = ($resultCode === 'CAPTURED' || $resultCode === 'SUCCESS' || $resultCode === 'APPROVED');
+            $isPaid = $resultCode === 'CAPTURED';
 
             return [
                 'is_paid' => $isPaid,
                 'result_code' => $resultCode,
-                'transaction_id' => $data['tranid'] ?? $data['paymentId'] ?? null,
+                'transaction_id' => $data['tranid'] ?? $data['transId'] ?? null,
+                'payment_id' => $data['paymentId'] ?? $data['paymentid'] ?? null,
                 'track_id' => $data['trackId'] ?? $data['trackid'] ?? null,
-                'amount' => $data['amt'] ?? null,
+                'amount' => isset($data['amt']) ? (string) $data['amt'] : null,
                 'auth_code' => $data['authCode'] ?? null,
                 'raw' => $data,
-                'error' => $isPaid ? null : ($data['error_text'] ?? "حالة العملية: {$resultCode}"),
+                'error' => $isPaid ? null : ($data['errorText'] ?? $data['error_text'] ?? "حالة العملية: {$resultCode}"),
             ];
 
         } catch (Exception $e) {
@@ -311,11 +267,77 @@ class AlRajhiPaymentService
                 'is_paid' => false,
                 'result_code' => 'DECRYPTION_ERROR',
                 'transaction_id' => null,
+                'payment_id' => null,
                 'track_id' => null,
                 'amount' => null,
+                'auth_code' => null,
                 'raw' => [],
                 'error' => 'فشل فك تشفير استجابة البنك: '.$e->getMessage(),
             ];
         }
+    }
+
+    /**
+     * Determine whether the amount reported by the gateway matches the order total.
+     */
+    public function amountMatchesOrder(?string $paidAmount, Order $order): bool
+    {
+        if ($paidAmount === null || ! is_numeric($paidAmount)) {
+            return false;
+        }
+
+        return $this->formatAmount($paidAmount) === $this->formatAmount($order->total_amount);
+    }
+
+    /**
+     * Format an amount with two decimals as expected by the gateway.
+     */
+    public function formatAmount(mixed $amount): string
+    {
+        return number_format((float) $amount, 2, '.', '');
+    }
+
+    /**
+     * Resolve the 32-byte AES-256 key from the terminal resource key.
+     */
+    protected function resolveKey(?string $key = null): string
+    {
+        $key = (string) ($key ?: $this->resourceKey);
+
+        if (strlen($key) !== 32) {
+            throw new Exception('Al Rajhi resource key must be exactly 32 characters.');
+        }
+
+        return $key;
+    }
+
+    /**
+     * The gateway wraps payloads in a single-element JSON array; return the inner object.
+     *
+     * @param  array<mixed>  $data
+     * @return array<string, mixed>
+     */
+    protected function unwrapList(array $data): array
+    {
+        if (array_is_list($data) && isset($data[0]) && is_array($data[0])) {
+            return $data[0];
+        }
+
+        return $data;
+    }
+
+    /**
+     * @param  array<string, mixed>  $raw
+     * @return array{success: bool, payment_url: ?string, payment_id: ?string, raw: array<string, mixed>, error: ?string}
+     */
+    protected function failedInitiation(string $error, array $raw = []): array
+    {
+        return [
+            'success' => false,
+            'payment_url' => null,
+            'payment_id' => null,
+            'raw' => $raw,
+            'error' => $error,
+        ];
     }
 }

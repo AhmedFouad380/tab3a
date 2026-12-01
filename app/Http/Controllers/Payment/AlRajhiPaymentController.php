@@ -110,6 +110,22 @@ class AlRajhiPaymentController extends Controller
             ]);
         }
 
+        if ($order->payment_status === 'paid') {
+            return view('payments.alrajhi.success', compact('order', 'verification'));
+        }
+
+        if ($verification['is_paid'] && ! $this->alRajhiService->amountMatchesOrder($verification['amount'], $order)) {
+            Log::critical('Al Rajhi callback amount mismatch', [
+                'order_number' => $order->order_number,
+                'order_total' => $order->total_amount,
+                'paid_amount' => $verification['amount'],
+                'transaction_id' => $verification['transaction_id'],
+            ]);
+
+            $verification['is_paid'] = false;
+            $verification['error'] = 'المبلغ المدفوع لا يطابق قيمة الطلب، يرجى التواصل مع الدعم.';
+        }
+
         if ($verification['is_paid']) {
             DB::transaction(function () use ($order, $verification, $raw) {
                 // Update Order Status
