@@ -186,6 +186,7 @@ class AlRajhiPaymentService
             $response = Http::timeout(25)
                 ->acceptJson()
                 ->asJson()
+                ->withHeaders(['X-FORWARDED-FOR' => request()->ip() ?? '127.0.0.1'])
                 ->post($this->baseUrl.'hosted.htm', $requestBody);
 
             if (! $response->successful()) {
@@ -279,6 +280,147 @@ class AlRajhiPaymentService
     }
 
     /**
+     * Ask the gateway for the real status of a transaction (Inquiry, action 8 on tranportal.htm).
+     *
+     * "reachable" is false only when the gateway could not be contacted or answered with an
+     * unreadable response; any definitive answer from the bank is reported as reachable.
+     *
+     * @return array{reachable: bool, is_paid: bool, result_code: ?string, amount: ?string, raw: array<string, mixed>, error: ?string}
+     */
+    public function inquireTransaction(Order $order, string $trackId, ?string $paymentId = null): array
+    {
+        $payload = [
+            'amt' => $this->formatAmount($order->total_amount),
+            'action' => '8',
+            'password' => $this->password,
+            'id' => $this->tranportalId,
+            'currencyCode' => $this->currencyCode,
+            'trackId' => $trackId,
+            'udf5' => $paymentId ? 'PaymentID' : 'TrackID',
+            'transId' => $paymentId ?: $trackId,
+        ];
+
+        try {
+            $response = Http::timeout(25)
+                ->acceptJson()
+                ->asJson()
+                ->withHeaders(['X-FORWARDED-FOR' => request()->ip() ?? '127.0.0.1'])
+                ->post($this->baseUrl.'tranportal.htm', [[
+                    'id' => $this->tranportalId,
+                    'trandata' => $this->encrypt($payload),
+                ]]);
+
+            if (! $response->successful()) {
+                Log::error('Al Rajhi Inquiry HTTP Error', [
+                    'order_number' => $order->order_number,
+                    'status' => $response->status(),
+                    'body' => $response->body(),
+                ]);
+
+                return $this->unreachableInquiry('HTTP '.$response->status());
+            }
+
+            $result = $this->unwrapList((array) $response->json());
+
+            if ((string) ($result['status'] ?? '') !== '1' || empty($result['trandata'])) {
+                Log::error('Al Rajhi Inquiry Rejected', [
+                    'order_number' => $order->order_number,
+                    'track_id' => $trackId,
+                    'error' => $result['error'] ?? null,
+                    'error_text' => $result['errorText'] ?? null,
+                ]);
+
+                return [
+                    'reachable' => true,
+                    'is_paid' => false,
+                    'result_code' => null,
+                    'amount' => null,
+                    'raw' => $result,
+                    'error' => $result['errorText'] ?? $result['error'] ?? 'رفض البنك طلب الاستعلام عن العملية.',
+                ];
+            }
+
+            $data = $this->decrypt((string) $result['trandata']);
+            $resultCode = strtoupper((string) ($data['result'] ?? ''));
+
+            Log::info('Al Rajhi Inquiry Response', [
+                'order_number' => $order->order_number,
+                'track_id' => $trackId,
+                'result' => $resultCode,
+                'amount' => $data['amt'] ?? null,
+            ]);
+
+            return [
+                'reachable' => true,
+                'is_paid' => in_array($resultCode, ['CAPTURED', 'SUCCESS'], true),
+                'result_code' => $resultCode,
+                'amount' => isset($data['amt']) ? (string) $data['amt'] : null,
+                'raw' => $data,
+                'error' => $data['errorText'] ?? null,
+            ];
+
+        } catch (Exception $e) {
+            Log::error('Al Rajhi Inquiry Exception', [
+                'order_number' => $order->order_number,
+                'message' => $e->getMessage(),
+            ]);
+
+            return $this->unreachableInquiry($e->getMessage());
+        }
+    }
+
+    /**
+     * Double-check a successful callback against the gateway Inquiry API before trusting it.
+     *
+     * If the bank answers and does not confirm the capture (or reports a different amount), the
+     * payment is treated as not paid. If the bank cannot be reached, the encrypted callback is
+     * kept as the source of truth so customers are not blocked by a temporary outage.
+     *
+     * @param  array<string, mixed>  $verification
+     * @return array<string, mixed>
+     */
+    public function confirmWithInquiry(array $verification, Order $order): array
+    {
+        if (! ($verification['is_paid'] ?? false) || ! config('services.alrajhi.verify_with_inquiry', true)) {
+            return $verification;
+        }
+
+        $inquiry = $this->inquireTransaction(
+            $order,
+            (string) ($verification['track_id'] ?? $order->order_number),
+            $verification['payment_id'] ?? null
+        );
+
+        $verification['inquiry'] = $inquiry;
+
+        if (! $inquiry['reachable']) {
+            Log::warning('Al Rajhi Inquiry unavailable, relying on encrypted callback', [
+                'order_number' => $order->order_number,
+                'error' => $inquiry['error'],
+            ]);
+
+            return $verification;
+        }
+
+        $amountConfirmed = $inquiry['amount'] === null || $this->amountMatchesOrder($inquiry['amount'], $order);
+
+        if (! $inquiry['is_paid'] || ! $amountConfirmed) {
+            Log::critical('Al Rajhi Inquiry did not confirm callback payment', [
+                'order_number' => $order->order_number,
+                'callback_result' => $verification['result_code'] ?? null,
+                'inquiry_result' => $inquiry['result_code'],
+                'inquiry_amount' => $inquiry['amount'],
+                'inquiry_error' => $inquiry['error'],
+            ]);
+
+            $verification['is_paid'] = false;
+            $verification['error'] = 'تعذر تأكيد عملية الدفع مع البنك، يرجى التواصل مع الدعم.';
+        }
+
+        return $verification;
+    }
+
+    /**
      * Build a unique track ID per payment attempt, since the gateway rejects reused track IDs.
      */
     public function makeTrackId(Order $order): string
@@ -354,6 +496,21 @@ class AlRajhiPaymentService
         }
 
         return $data;
+    }
+
+    /**
+     * @return array{reachable: bool, is_paid: bool, result_code: ?string, amount: ?string, raw: array<string, mixed>, error: ?string}
+     */
+    protected function unreachableInquiry(string $error): array
+    {
+        return [
+            'reachable' => false,
+            'is_paid' => false,
+            'result_code' => null,
+            'amount' => null,
+            'raw' => [],
+            'error' => $error,
+        ];
     }
 
     /**

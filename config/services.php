@@ -42,6 +42,7 @@ return [
         'resource_key' => env('ALRAJHI_RESOURCE_KEY'),
         'currency_code' => env('ALRAJHI_CURRENCY_CODE', '682'),
         'mode' => env('ALRAJHI_MODE', 'sandbox'),
+        'verify_with_inquiry' => env('ALRAJHI_VERIFY_WITH_INQUIRY', true),
     ],
 
     'fourjawaly' => [

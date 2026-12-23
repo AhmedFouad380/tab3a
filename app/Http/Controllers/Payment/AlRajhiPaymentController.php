@@ -76,16 +76,17 @@ class AlRajhiPaymentController extends Controller
 
         if (empty($encryptedTrandata)) {
             Log::warning('Al Rajhi callback received with missing trandata', [
-                'params' => $request->all(),
+                'params' => $request->except('trandata'),
             ]);
 
             return view('payments.alrajhi.failed', [
                 'order' => null,
-                'errorMessage' => 'لم يتم استلام بيانات المعاملة المشفرة من البنك.',
+                'errorMessage' => $this->gatewayErrorMessage($request, 'لم يتم استلام بيانات المعاملة المشفرة من البنك.'),
             ]);
         }
 
         $verification = $this->alRajhiService->verifyCallback($encryptedTrandata);
+        $verification['payment_id'] ??= $request->input('paymentid') ?? $request->input('paymentId');
         $trackId = $verification['track_id'];
         $raw = $verification['raw'] ?? [];
         $orderId = $raw['udf1'] ?? null;
@@ -119,6 +120,8 @@ class AlRajhiPaymentController extends Controller
             $verification['is_paid'] = false;
             $verification['error'] = 'المبلغ المدفوع لا يطابق قيمة الطلب، يرجى التواصل مع الدعم.';
         }
+
+        $verification = $this->alRajhiService->confirmWithInquiry($verification, $order);
 
         if ($verification['is_paid']) {
             DB::transaction(function () use ($order, $verification, $raw) {
@@ -236,8 +239,15 @@ class AlRajhiPaymentController extends Controller
     public function error(Request $request): View
     {
         $encryptedTrandata = $request->input('trandata');
-        $errorMessage = 'تم إلغاء عملية الدفع أو تعذر إكمالها.';
+        $errorMessage = $this->gatewayErrorMessage($request, 'تم إلغاء عملية الدفع أو تعذر إكمالها.');
         $order = null;
+
+        Log::warning('Al Rajhi error redirect received', [
+            'error' => $request->input('Error') ?? $request->input('error'),
+            'error_text' => $request->input('ErrorText') ?? $request->input('errorText'),
+            'payment_id' => $request->input('paymentid') ?? $request->input('paymentId'),
+            'tran_id' => $request->input('tranid'),
+        ]);
 
         if (! empty($encryptedTrandata)) {
             $verification = $this->alRajhiService->verifyCallback($encryptedTrandata);
@@ -251,6 +261,21 @@ class AlRajhiPaymentController extends Controller
             'order' => $order,
             'errorMessage' => $errorMessage,
         ]);
+    }
+
+    /**
+     * Build the error message the gateway sends as plain request parameters when "trandata" is empty.
+     */
+    protected function gatewayErrorMessage(Request $request, string $default): string
+    {
+        $errorText = $request->input('ErrorText') ?? $request->input('errorText');
+        $errorCode = $request->input('Error') ?? $request->input('error');
+
+        if (filled($errorText)) {
+            return filled($errorCode) ? "{$errorText} ({$errorCode})" : (string) $errorText;
+        }
+
+        return filled($errorCode) ? "{$default} ({$errorCode})" : $default;
     }
 
     /**

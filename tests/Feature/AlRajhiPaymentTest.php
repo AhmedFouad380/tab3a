@@ -21,6 +21,8 @@ class AlRajhiPaymentTest extends TestCase
 
     private const HOSTED_URL = 'https://securepayments.alrajhibank.com.sa/pg/payment/hosted.htm';
 
+    private const TRANPORTAL_URL = 'https://securepayments.alrajhibank.com.sa/pg/payment/tranportal.htm';
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -31,6 +33,30 @@ class AlRajhiPaymentTest extends TestCase
         Config::set('services.alrajhi.currency_code', '682');
         Config::set('services.alrajhi.mode', 'sandbox');
         Config::set('services.alrajhi.base_url', null);
+
+        Http::preventStrayRequests();
+    }
+
+    /**
+     * Fake the gateway Inquiry API, echoing back the inquired track ID and amount unless overridden.
+     */
+    private function fakeInquiry(string $result = 'CAPTURED', ?string $amount = null): void
+    {
+        Http::fake([
+            self::TRANPORTAL_URL => function (Request $request) use ($result, $amount) {
+                $service = new AlRajhiPaymentService;
+                $inquiry = $service->decrypt($request->data()[0]['trandata']);
+
+                return Http::response([[
+                    'status' => '1',
+                    'trandata' => $service->encrypt([
+                        'result' => $result,
+                        'amt' => $amount ?? $inquiry['amt'],
+                        'trackId' => $inquiry['trackId'],
+                    ]),
+                ]], 200);
+            },
+        ]);
     }
 
     private function createUser(): User
@@ -112,6 +138,7 @@ class AlRajhiPaymentTest extends TestCase
             $trandata = (new AlRajhiPaymentService)->decrypt($body[0]['trandata']);
 
             return $request->url() === self::HOSTED_URL
+                && $request->header('X-FORWARDED-FOR') === ['127.0.0.1']
                 && $body[0]['id'] === 'TEST_TRAN_ID'
                 && $body[0]['responseURL'] === route('payment.alrajhi.callback')
                 && $trandata['action'] === '1'
@@ -146,6 +173,8 @@ class AlRajhiPaymentTest extends TestCase
 
     public function test_callback_with_suffixed_track_id_marks_order_paid(): void
     {
+        $this->fakeInquiry();
+
         $order = $this->createOrder($this->createUser());
 
         $encryptedTrandata = (new AlRajhiPaymentService)->encrypt([
@@ -194,6 +223,8 @@ class AlRajhiPaymentTest extends TestCase
 
     public function test_callback_successful_payment_updates_order_and_creates_payment(): void
     {
+        $this->fakeInquiry();
+
         $user = $this->createUser();
         $order = $this->createOrder($user);
 
@@ -299,6 +330,8 @@ class AlRajhiPaymentTest extends TestCase
 
     public function test_repeated_successful_callback_is_processed_once(): void
     {
+        $this->fakeInquiry();
+
         $user = $this->createUser();
         $order = $this->createOrder($user);
 
@@ -317,6 +350,122 @@ class AlRajhiPaymentTest extends TestCase
 
         $this->assertDatabaseCount('order_status_histories', 1);
         $this->assertDatabaseCount('app_notifications', 1);
+    }
+
+    public function test_successful_callback_is_confirmed_with_inquiry_api(): void
+    {
+        $this->fakeInquiry();
+        $order = $this->createOrder($this->createUser());
+        $trackId = $order->order_number.'-AB12CD';
+
+        $encryptedTrandata = (new AlRajhiPaymentService)->encrypt([
+            'paymentId' => '600202633514257799',
+            'result' => 'CAPTURED',
+            'transId' => 'ARB-TXN-INQ',
+            'trackId' => $trackId,
+            'amt' => '57.50',
+            'udf1' => (string) $order->id,
+        ]);
+
+        $this->post(route('payment.alrajhi.callback'), ['trandata' => $encryptedTrandata])
+            ->assertViewIs('payments.alrajhi.success');
+
+        Http::assertSent(function (Request $request) use ($trackId): bool {
+            if ($request->url() !== self::TRANPORTAL_URL) {
+                return false;
+            }
+
+            $inquiry = (new AlRajhiPaymentService)->decrypt($request->data()[0]['trandata']);
+
+            return $request->data()[0]['id'] === 'TEST_TRAN_ID'
+                && $request->hasHeader('X-FORWARDED-FOR')
+                && $inquiry['action'] === '8'
+                && $inquiry['amt'] === '57.50'
+                && $inquiry['trackId'] === $trackId
+                && $inquiry['udf5'] === 'PaymentID'
+                && $inquiry['transId'] === '600202633514257799';
+        });
+
+        $this->assertEquals('paid', $order->refresh()->payment_status);
+    }
+
+    public function test_callback_is_not_paid_when_inquiry_does_not_confirm_capture(): void
+    {
+        $this->fakeInquiry('NOT CAPTURED');
+        $order = $this->createOrder($this->createUser());
+
+        $encryptedTrandata = (new AlRajhiPaymentService)->encrypt([
+            'result' => 'CAPTURED',
+            'transId' => 'ARB-TXN-FAKE',
+            'trackId' => $order->order_number,
+            'amt' => '57.50',
+            'udf1' => (string) $order->id,
+        ]);
+
+        $this->post(route('payment.alrajhi.callback'), ['trandata' => $encryptedTrandata])
+            ->assertViewIs('payments.alrajhi.failed')
+            ->assertSee('تعذر تأكيد عملية الدفع مع البنك');
+
+        $this->assertEquals('unpaid', $order->refresh()->payment_status);
+        $this->assertDatabaseMissing('payments', ['order_id' => $order->id, 'status' => 'successful']);
+    }
+
+    public function test_callback_is_not_paid_when_inquiry_reports_a_different_amount(): void
+    {
+        $this->fakeInquiry('CAPTURED', '1.00');
+        $order = $this->createOrder($this->createUser());
+
+        $encryptedTrandata = (new AlRajhiPaymentService)->encrypt([
+            'result' => 'CAPTURED',
+            'transId' => 'ARB-TXN-AMT',
+            'trackId' => $order->order_number,
+            'amt' => '57.50',
+            'udf1' => (string) $order->id,
+        ]);
+
+        $this->post(route('payment.alrajhi.callback'), ['trandata' => $encryptedTrandata])
+            ->assertViewIs('payments.alrajhi.failed');
+
+        $this->assertEquals('unpaid', $order->refresh()->payment_status);
+    }
+
+    public function test_callback_relies_on_encrypted_response_when_inquiry_is_unreachable(): void
+    {
+        Http::fake([self::TRANPORTAL_URL => Http::response('Service Unavailable', 503)]);
+        $order = $this->createOrder($this->createUser());
+
+        $encryptedTrandata = (new AlRajhiPaymentService)->encrypt([
+            'result' => 'CAPTURED',
+            'transId' => 'ARB-TXN-DOWN',
+            'trackId' => $order->order_number,
+            'amt' => '57.50',
+            'udf1' => (string) $order->id,
+        ]);
+
+        $this->post(route('payment.alrajhi.callback'), ['trandata' => $encryptedTrandata])
+            ->assertViewIs('payments.alrajhi.success');
+
+        $this->assertEquals('paid', $order->refresh()->payment_status);
+    }
+
+    public function test_callback_without_trandata_shows_gateway_error_text(): void
+    {
+        $this->post(route('payment.alrajhi.callback'), [
+            'paymentid' => '600202633514257799',
+            'Error' => 'IPAY0100124',
+            'ErrorText' => 'Problem occurred while validating transaction data',
+        ])
+            ->assertViewIs('payments.alrajhi.failed')
+            ->assertSee('Problem occurred while validating transaction data (IPAY0100124)');
+    }
+
+    public function test_error_redirect_without_trandata_shows_gateway_error_text(): void
+    {
+        $this->post(route('payment.alrajhi.error'), [
+            'ErrorText' => 'Transaction cancelled by user',
+        ])
+            ->assertViewIs('payments.alrajhi.failed')
+            ->assertSee('Transaction cancelled by user');
     }
 
     public function test_api_initiate_payment_for_authenticated_user(): void
@@ -348,6 +497,8 @@ class AlRajhiPaymentTest extends TestCase
 
     public function test_self_print_order_and_kiosk_sync_with_alrajhi_callback(): void
     {
+        $this->fakeInquiry();
+
         $user = $this->createUser();
         $branch = Branch::create([
             'name' => ['ar' => 'فرع الرياض', 'en' => 'Riyadh Branch'],
